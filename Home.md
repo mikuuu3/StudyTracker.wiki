@@ -1,1 +1,1 @@
-Welcome to the StudyTracker wiki!
+ERD 설계(ERD-설계)
