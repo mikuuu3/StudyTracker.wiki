@@ -1,4 +1,5 @@
 # ERD 설계 (SQL 스크립트)
+- 사용 DB: MySQL 8.0.16 이상 (CHECK 제약조건 적용 기준)
 
 ## 1. 전체 구조 개요
 
@@ -31,7 +32,7 @@ CREATE TABLE subject (
 - `color` : 과목별 비율, 주간 그래프에서 과목 구분에 사용하는 색상 코드
 - `is_archived` : 과목 삭제 대신 숨김 처리. 과목을 숨겨도 과거 기록과 통계 유지
 - 과목 물리 삭제는 하지 않음 (`study_record` FK 보호)
-- **보완 사항 (애플리케이션 로직)**: 아카이빙된(`is_archived = TRUE`) 과목과 동일한 이름으로 신규 과목 생성 시, `uq_subject_name` 충돌이 발생합니다. 애플리케이션 단에서 "기존에 숨겨진 동일 이름의 과목이 존재합니다. 다시 복구하시겠습니까?" 와 같은 복구 흐름으로 처리하거나 생성 전 체크 로직을 포함합니다.
+- **보완 사항 (애플리케이션 로직)**: 아카이브 과목과 동일 이름으로 신규 생성 시 `uq_subject_name` 충돌 발생 → "숨겨진 동일 이름의 과목이 있습니다. 복구하시겠습니까?" 흐름으로 처리하거나 생성 전 중복 체크
 
 ---
 
@@ -77,21 +78,25 @@ CREATE TABLE goal (
     subject_id  BIGINT NULL,
     type        VARCHAR(10) NOT NULL,
     target_sec  INT NOT NULL,
-
-    CONSTRAINT fk_goal_subject FOREIGN KEY (subject_id) 
-        REFERENCES subject(id) ON DELETE CASCADE,
+    subject_key BIGINT GENERATED ALWAYS AS (IFNULL(subject_id, 0)) STORED,
+ 
+    CONSTRAINT fk_goal_subject FOREIGN KEY (subject_id)
+        REFERENCES subject(id) ON DELETE RESTRICT,
     CONSTRAINT ck_goal_type CHECK (type IN ('DAILY', 'WEEKLY')),
-    CONSTRAINT ck_goal_target CHECK (target_sec > 0)
+    CONSTRAINT ck_goal_target CHECK (target_sec > 0),
+    CONSTRAINT uq_goal_scope UNIQUE (subject_key, type)
 );
 ```
 
-- `subject_id` : NULL이면 전체 목표, 값이 있으면 해당 과목의 목표. 과목 삭제 시 연관된 목표도 함께 삭제되도록 `ON DELETE CASCADE` 적용
+- `subject_id` : NULL이면 전체 목표, 값이 있으면 해당 과목의 목표. 과목은 물리 삭제하지 않으므로 `ON DELETE RESTRICT` 적용
 - `type` : `CHECK (type IN ('DAILY', 'WEEKLY'))`를 추가하여 대문자 'DAILY', 'WEEKLY' 값만 허용하도록 도메인 무결성 강화
 - `target_sec` : 목표 시간(초)
 - 달성률은 저장하지 않음. `study_record` 합계 / `target_sec`으로 조회 시 계산
-- **동일 조건 목표 중복 방지**: 
-  - (과목별 목표) 애플리케이션 단 또는 DB 단에서 동일 과목/동일 타입의 중복 입력을 차단합니다.
-  - (전체 목표) `subject_id IS NULL`인 전체 목표 중복 방지는 애플리케이션 로직에서 처리합니다. (MySQL 8.0.13 이상 사용 시 Virtual Generated Column을 추가하여 `UNIQUE(subject_id, type)` 제약조건 적용 가능)
+- **동일 조건 목표 중복 방지**
+  - `subject_key` : `IFNULL(subject_id, 0)`으로 계산되는 생성 컬럼. 전체 목표(`subject_id IS NULL`)를 0으로 변환해 NULL 중복 허용 문제를 우회
+  - `uq_goal_scope` : `(subject_key, type)` UNIQUE → 전체 목표와 과목별 목표의 중복을 DB에서 차단
+  - `INSERT` 시 `subject_key`는 지정하지 않음 (자동 계산)
+- 과목 아카이브 시 해당 과목의 `goal`은 조회에서 제외 (데이터는 유지)
 
 ---
 
@@ -123,7 +128,7 @@ INSERT INTO setting (id) VALUES (1);
 
 ```
 subject (1) ──< (N) study_record     [과목 삭제 시 RESTRICT]
-subject (0..1) ──< (N) goal          [goal.subject_id NULL이면 전체 목표, 과목 삭제 시 CASCADE]
+subject (0..1) ──< (N) goal          [goal.subject_id NULL이면 전체 목표, 과목 삭제 시 RESTRICT]
 setting                              (독립 테이블, 단일 행)
 ```
 
@@ -140,8 +145,8 @@ setting                              (독립 테이블, 단일 행)
 | 기록 저장 | study_record |
 | 오늘 총합 | `study_date = 오늘`의 `duration_sec` 합계 |
 | 과목별 비율 | `subject_id`별 합계 / 전체 합계 |
-| 주간 그래프 | 최근 7일 `study_date`별 합계 |
-| 목표 시간, 달성률 | goal.target_sec 대비 study_record 합계 |
+| 주간 그래프 | 이번 주(일~토) `study_date`별 합계 |
+| 목표 시간, 달성률 | goal.target_sec 대비 study_record 합계 (주간 목표는 이번 주 일~토 기준) |
 | 배경 설정 | setting |
 
 ---
